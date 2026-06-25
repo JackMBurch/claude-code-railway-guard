@@ -20,6 +20,7 @@
       "Bash(railway ssh:*)",
       "Bash(railway delete:*)",
       "Bash(railway environment delete:*)",
+      "Bash(railway service delete:*)",
       "Bash(railway volume delete:*)",
       "Bash(railway bucket delete:*)"
     ]

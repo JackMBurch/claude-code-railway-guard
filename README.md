@@ -30,8 +30,8 @@ This hook resolves the **target environment at call time** — from an explicit
 | --- | --- | --- |
 | **Read-only** | `status`, `logs`, `list`, `variables list`, `link`, `metrics`, `docs`, `whoami` | defer (no guard) |
 | **Shared-DB / shell** | `run`, `shell`, `connect`, `ssh` | **deny** (all envs) |
-| **Catastrophic / cross-env** | `delete` (project), `environment delete`, `volume delete`, `bucket delete` | **deny** (all envs) |
-| **Other mutating** | `up`, `deploy`, `redeploy`, `down`, `variable set/delete`, `domain`/`service` mgmt | **deny** on a deny-env (default: `production`), **ask** elsewhere |
+| **Catastrophic / cross-env** | `delete` (project), `environment delete`, `service delete`, `volume delete`, `bucket delete` | **deny** (all envs) |
+| **Other mutating** | `up`, `deploy`, `redeploy`, `down`, `add`, `variable set/delete`, `domain` mgmt, `service create`, `environment create` | **deny** on a deny-env (default: `production prod`), **ask** elsewhere |
 | **Environment undetermined** | mutating command, no `-e` flag, link unreadable | **deny** (fail closed) |
 
 `run`/`shell`/`connect` are blocked everywhere because they execute arbitrary

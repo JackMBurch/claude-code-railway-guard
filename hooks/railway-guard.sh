@@ -8,8 +8,9 @@
 #       (connect, run, shell, ssh) -- these reach your live database /
 #       container with real credentials and can mutate data irreversibly.
 #   - Catastrophic / cross-env commands -> DENY in every environment
-#       (project delete, environment delete, volume/bucket delete) -- these
-#       are irreversible and not scoped to a single environment.
+#       (project delete, environment delete, service delete, volume/bucket
+#       delete) -- these are irreversible and tear down resources (and their
+#       data) regardless of the active environment.
 #   - Other mutating commands           -> environment-conditional
 #       (up/deploy/redeploy/down, variable set/delete, domain/service mgmt):
 #         a "deny" environment (default: production) -> DENY
@@ -59,9 +60,11 @@ tool="$(printf '%s' "$payload" | jq -r '.tool_name // ""' 2>/dev/null || true)"
 command="$(printf '%s' "$payload" | jq -r '.tool_input.command // ""' 2>/dev/null || true)"
 [ -n "$command" ] || exit 0
 
-# Fast path: nothing that looks like a railway invocation -> defer immediately.
-# Matches `railway`, `/abs/path/railway`, `FOO=bar railway`, etc.
-printf '%s' "$command" | grep -Eq '(^|[[:space:]>;&|(])([[:graph:]]*/)?railway([[:space:]]|$)' || exit 0
+# Fast path: nothing that even mentions railway -> defer immediately. We match
+# the bare word so invocations wrapped in $(...), backticks, or a shell runner
+# ("bash -c 'railway ...'") still reach the per-segment analysis below, which
+# decides whether each occurrence is a real invocation.
+printf '%s' "$command" | grep -Eqw 'railway' || exit 0
 
 payload_cwd="$(printf '%s' "$payload" | jq -r '.cwd // ""' 2>/dev/null || true)"
 
@@ -99,15 +102,29 @@ promote() { # $1=decision $2=reason  -- raise overall to the stricter of the two
   esac
 }
 
+# Command substitution -- $(...) and `...` -- always executes its contents, so
+# unwrap it before splitting so an inner railway invocation is still judged. We
+# deliberately do NOT strip ordinary quotes here: a railway mention inside a
+# plain string literal (e.g. a commit message) is not an invocation.
+scan="$(printf '%s' "$command" | sed -E 's/\$\(|`|\)/ /g')"
+
 # Split on command separators so each railway invocation is judged on its own.
 IFS=$'\n' read -rd '' -a segments < <(
-  printf '%s' "$command" | sed -E 's/\&\&|\|\||;|\||\n/\n/g'; printf '\0'
+  printf '%s' "$scan" | sed -E 's/\&\&|\|\||;|\||\n/\n/g'; printf '\0'
 )
 
 for seg in "${segments[@]}"; do
-  printf '%s' "$seg" | grep -Eq '(^|[[:space:]])([[:graph:]]*/)?railway([[:space:]]|$)' || continue
+  # A shell runner (bash/sh/zsh/... -c, or eval) executes its quoted argument,
+  # so strip quotes for those segments to expose an inner railway invocation.
+  scan_seg="$seg"
+  if printf '%s' "$seg" | grep -Eq '(^|[[:space:]])(eval|bash|sh|zsh|dash|ksh)([[:space:]]|$)'; then
+    scan_seg="${scan_seg//\'/ }"
+    scan_seg="${scan_seg//\"/ }"
+  fi
 
-  read -ra toks <<< "$seg"
+  printf '%s' "$scan_seg" | grep -Eq '(^|[[:space:]])([[:graph:]]*/)?railway([[:space:]]|$)' || continue
+
+  read -ra toks <<< "$scan_seg"
 
   # Find the railway token, then the first two non-flag tokens (sub1/sub2) and
   # any explicit -e/--environment value anywhere after it.
@@ -134,7 +151,7 @@ for seg in "${segments[@]}"; do
   done
 
   has_set_flag=0
-  printf '%s' "$seg" | grep -Eq -- '--set($|[[:space:]=])|--set-from-stdin' && has_set_flag=1
+  printf '%s' "$scan_seg" | grep -Eq -- '--set($|[[:space:]=])|--set-from-stdin' && has_set_flag=1
 
   decision=""; klass=""
   case "$sub1" in
@@ -144,12 +161,15 @@ for seg in "${segments[@]}"; do
       case "$sub2" in delete|remove|rm) decision="deny"; klass="environment deletion" ;; esac ;;
     volume|volumes|bucket|buckets)
       case "$sub2" in delete|remove|rm) decision="deny"; klass="volume/bucket deletion" ;; esac ;;
+    service|services)
+      case "$sub2" in delete|remove|rm) decision="deny"; klass="service deletion" ;; esac ;;
   esac
 
   if [ -z "$decision" ]; then
     mutating=""
     case "$sub1" in
-      up|deploy|redeploy|down|add) mutating="deploy/redeploy" ;;
+      up|deploy|redeploy|down) mutating="deploy/redeploy" ;;
+      add)                     mutating="resource add" ;;
       deployment|deployments)
         case "$sub2" in up|deploy|redeploy) mutating="deploy/redeploy" ;; esac ;;
       variable|variables)
@@ -158,7 +178,9 @@ for seg in "${segments[@]}"; do
       domain|domains)
         case "$sub2" in add|delete|remove|rm|update) mutating="domain change" ;; esac ;;
       service|services)
-        case "$sub2" in delete|remove|rm|create|new) mutating="service change" ;; esac ;;
+        case "$sub2" in create|new) mutating="service change" ;; esac ;;
+      environment|env)
+        case "$sub2" in new|create) mutating="environment change" ;; esac ;;
     esac
     if [ -n "$mutating" ]; then
       env="${explicit_env:-$(linked_env_for_cwd || true)}"

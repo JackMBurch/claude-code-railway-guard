@@ -39,14 +39,23 @@ run connect "railway connect Postgres"                deny
 run delproj "railway delete"                          deny
 run delenv  "railway environment delete staging"      deny
 run delvol  "railway volume delete some-volume"       deny
+run delsvc  "railway service delete web"              deny
 
 echo "=== env-scoped: staging linked -> ask ==="
 run redep   "railway redeploy"                        ask
 run upcmd   "railway up"                              ask
+run addcmd  "railway add --database postgres"         ask
+run envnew  "railway environment new preview"         ask
 run varset  "railway variables set FOO=bar"           ask
 run varsetf "railway variables --set FOO=bar"         ask
 run fullp   "/opt/node/bin/railway redeploy"          ask
 run chained "cd app && railway redeploy --service web" ask
+
+echo "=== hardening: substitution / shell-runner wrappers are not a bypass ==="
+run subst   'echo $(railway redeploy -e production)'  deny
+run backt   '`railway redeploy -e production`'        deny
+run bashc   "bash -c 'railway redeploy -e production'" deny
+run shc     "sh -c \"railway up -e prod\""            deny
 
 echo "=== env-scoped: explicit deny-env (production) -> deny ==="
 run redepP  "railway redeploy -e production"          deny
