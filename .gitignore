@@ -1,0 +1,13 @@
+# Editor / OS cruft
+.DS_Store
+*.swp
+*~
+
+# Never commit a real Railway CLI config (contains access/refresh tokens)
+config.json
+.railway/
+*.railway.json
+
+# Local environment
+.env
+.env.*
