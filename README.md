@@ -159,8 +159,10 @@ an environment-scoped token enforces that production can't be reached at all.
   precedence over an `allow`.
 - The guard matches known mutating subcommands. An unknown future subcommand
   defaults to *defer*; open an issue/PR to add it.
-- This is a guardrail, not a security boundary. Use least-privilege Railway
-  tokens and review actions on production regardless.
+- This is a guardrail, not a security boundary. It can reduce accidents; it
+  can't stop a determined bypass. For a capability-level boundary add an
+  [environment-scoped token](#defense-in-depth-environment-scoped-tokens), and
+  review actions on production regardless.
 
 ## License
 
