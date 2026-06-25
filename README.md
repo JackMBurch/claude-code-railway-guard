@@ -116,6 +116,41 @@ exits 0:
 For deferred (read-only or non-railway) commands it prints nothing and exits 0,
 leaving Claude Code's normal permission flow untouched.
 
+## Defense in depth: environment-scoped tokens
+
+This hook is a **policy** layer — it decides deny/ask per command and environment.
+You can add a **capability** layer underneath it so production is not just
+denied, but *unreachable*.
+
+**Railway has no read-only tokens.** Every token type (account / workspace /
+project / OAuth) grants full operational access within its scope, and tokens
+inherit the role of the user they're tied to. The roles are **Admin** (full),
+**Member** (read-write), and **Deployer** (deploy via GitHub only — *no CLI*).
+None is read-only, so a read-only CLI token cannot be constructed. (See
+[Railway support](https://station.railway.com/questions/api-token-read-only-access-9d09e714).)
+
+What you *can* do is scope a token to a single **environment**. A **project
+token** (Project Settings → Tokens, bound to one environment) is still
+read-write *within* that environment, but the API rejects any call against any
+other environment — so a `staging` token literally cannot touch `production`.
+
+```bash
+# Project tokens use RAILWAY_TOKEN (account/workspace tokens use RAILWAY_API_TOKEN).
+RAILWAY_TOKEN=<staging-project-token> railway status
+RAILWAY_TOKEN=<staging-project-token> railway redeploy   # -e production -> auth error
+```
+
+> **This only adds a real boundary if the scoped token is the agent's *only*
+> credential.** `railway login` writes a full-access account token to
+> `~/.railway/config.json`; the CLI prefers `RAILWAY_TOKEN` when set, but the
+> login remains a fallback. For an airtight capability boundary, run the agent
+> in a context that has **only** `RAILWAY_TOKEN` exported and **no** logged-in
+> config (e.g. a dedicated CI/automation shell). Alongside an interactive login,
+> the scoped token adds little over the hook.
+
+Pair the two for the strongest setup: the hook enforces the deny/ask policy, and
+an environment-scoped token enforces that production can't be reached at all.
+
 ## Caveats
 
 - The Railway plugin/skill distributed by Railway ships an **auto-approve** hook
