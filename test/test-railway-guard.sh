@@ -72,9 +72,20 @@ dec=$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision')
 if [ "$dec" = "deny" ]; then pass=$((pass+1)); printf "PASS  %-6s %-11s | %s\n" deny "[denyenvs]" "DENY_ENVS includes staging -> railway redeploy"
 else fail=$((fail+1)); printf "FAIL  got=%-6s want=deny [denyenvs]\n" "$dec"; fi
 
-echo "=== false-positive guard: railway as string/arg -> defer ==="
-run gitmsg  "git commit -m \"railway delete is scary\"" defer
+echo "=== command-position env-assignment prefix -> still guarded ==="
+run envup   "FOO=bar railway up"                      ask
+run envprod "env RAILWAY_X=1 railway redeploy -e production" deny
+
+echo "=== false-positive guard: railway only MENTIONED (not command position) -> defer ==="
+run gitmsg1 "git commit -m \"railway delete is scary\""  defer
+run gitmsg2 "git commit -m \"add railway redeploy guard\"" defer
+run gitmsg3 "git commit -m \"the railway delete thing\""   defer
+run gitmsg4 "git commit -m \"railway down for maintenance\"" defer
+run echodoc "echo \"see railway docs for details\""   defer
+run printfu "printf \"deploy via railway up\\n\""     defer
 run grepr   "grep -rn railway ."                      defer
+run catf    "cat railway-guard.sh"                    defer
+run runself "bash test-railway-guard.sh"              defer
 
 echo
 echo "RESULT: $pass passed, $fail failed"

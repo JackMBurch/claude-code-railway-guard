@@ -17,6 +17,12 @@
 #         any other environment (e.g. staging)       -> ASK
 #   - Environment cannot be determined  -> fail closed -> DENY.
 #
+# Only railway invocations in COMMAND POSITION are guarded -- the first command
+# token of a segment, the contents of a `$(...)`/backtick substitution, or the
+# inner command of a shell runner (`bash -c '...'`, `eval "..."`). A bare mention
+# of "railway" as an argument to another command (a commit message, an echo,
+# `grep railway`) is NOT an invocation and is left alone.
+#
 # Why a hook and not just permissions.deny/ask: static permission rules match
 # the command TEXT, but `railway redeploy` carries no environment in its text --
 # it acts on whatever environment the directory is linked to. Only a hook can
@@ -53,6 +59,13 @@ is_deny_env() { # $1=env name -> 0 if it is a hard-deny environment
   return 1
 }
 
+dequote() { # strip one layer of surrounding single/double quotes from $1
+  local s="$1"
+  s="${s#\"}"; s="${s%\"}"
+  s="${s#\'}"; s="${s%\'}"
+  printf '%s' "$s"
+}
+
 payload="$(cat)"
 tool="$(printf '%s' "$payload" | jq -r '.tool_name // ""' 2>/dev/null || true)"
 [ "$tool" = "Bash" ] || exit 0
@@ -60,10 +73,7 @@ tool="$(printf '%s' "$payload" | jq -r '.tool_name // ""' 2>/dev/null || true)"
 command="$(printf '%s' "$payload" | jq -r '.tool_input.command // ""' 2>/dev/null || true)"
 [ -n "$command" ] || exit 0
 
-# Fast path: nothing that even mentions railway -> defer immediately. We match
-# the bare word so invocations wrapped in $(...), backticks, or a shell runner
-# ("bash -c 'railway ...'") still reach the per-segment analysis below, which
-# decides whether each occurrence is a real invocation.
+# Quick bail: the bare word railway must appear at all (cheap pre-filter).
 printf '%s' "$command" | grep -Eqw 'railway' || exit 0
 
 payload_cwd="$(printf '%s' "$payload" | jq -r '.cwd // ""' 2>/dev/null || true)"
@@ -102,47 +112,61 @@ promote() { # $1=decision $2=reason  -- raise overall to the stricter of the two
   esac
 }
 
-# Command substitution -- $(...) and `...` -- always executes its contents, so
-# unwrap it before splitting so an inner railway invocation is still judged. We
-# deliberately do NOT strip ordinary quotes here: a railway mention inside a
-# plain string literal (e.g. a commit message) is not an invocation.
-scan="$(printf '%s' "$command" | sed -E 's/\$\(|`|\)/ /g')"
+# Expand command substitution -- $(...) and `...` -- into their OWN segments so
+# an inner railway invocation lands in command position. Plain quotes are NOT
+# unwrapped here: a railway mention inside a string literal is not an invocation.
+scan="$(printf '%s' "$command" | sed -E 's/\$\(|`|\)/\n/g')"
 
-# Split on command separators so each railway invocation is judged on its own.
+# Then split on shell command separators; each piece is one command context.
 IFS=$'\n' read -rd '' -a segments < <(
-  printf '%s' "$scan" | sed -E 's/\&\&|\|\||;|\||\n/\n/g'; printf '\0'
+  printf '%s' "$scan" | sed -E 's/\&\&|\|\||;|\|/\n/g'; printf '\0'
 )
 
+runner_re='^(bash|sh|zsh|dash|ksh|eval|env|nohup|nice|timeout|xargs)$'
+
 for seg in "${segments[@]}"; do
-  # A shell runner (bash/sh/zsh/... -c, or eval) executes its quoted argument,
-  # so strip quotes for those segments to expose an inner railway invocation.
-  scan_seg="$seg"
-  if printf '%s' "$seg" | grep -Eq '(^|[[:space:]])(eval|bash|sh|zsh|dash|ksh)([[:space:]]|$)'; then
-    scan_seg="${scan_seg//\'/ }"
-    scan_seg="${scan_seg//\"/ }"
-  fi
+  printf '%s' "$seg" | grep -Eqw 'railway' || continue
 
-  printf '%s' "$scan_seg" | grep -Eq '(^|[[:space:]])([[:graph:]]*/)?railway([[:space:]]|$)' || continue
+  read -ra toks <<< "$seg"
+  [ "${#toks[@]}" -gt 0 ] || continue
 
-  read -ra toks <<< "$scan_seg"
-
-  # Find the railway token, then the first two non-flag tokens (sub1/sub2) and
-  # any explicit -e/--environment value anywhere after it.
-  ri=-1
-  for i in "${!toks[@]}"; do
-    base="${toks[$i]##*/}"
-    [ "$base" = "railway" ] && { ri=$i; break; }
+  # Walk to the command token. Skip leading VAR=val assignments. If we hit a
+  # shell runner (bash -c / eval / ...), step past it and its option flags and
+  # treat what follows as the inner command -- this exposes `bash -c 'railway'`.
+  k=0
+  stripq=0
+  while [ "$k" -lt "${#toks[@]}" ]; do
+    tk="${toks[$k]}"
+    if [[ "$tk" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then k=$((k+1)); continue; fi
+    base="${tk##*/}"
+    if [[ "$base" =~ $runner_re ]]; then
+      stripq=1; k=$((k+1))
+      while [ "$k" -lt "${#toks[@]}" ] && [[ "${toks[$k]}" == -* ]]; do k=$((k+1)); done
+      continue
+    fi
+    break
   done
-  [ "$ri" -ge 0 ] || continue
+  [ "$k" -lt "${#toks[@]}" ] || continue
 
+  # A railway invocation requires railway in command position. When we reduced a
+  # shell runner the inner command's words may be quoted -- dequote to compare.
+  cmd_tok="${toks[$k]}"
+  [ "$stripq" -eq 1 ] && cmd_tok="$(dequote "$cmd_tok")"
+  cmdbase="${cmd_tok##*/}"
+  [ "$cmdbase" = "railway" ] || continue
+  ri=$k
+
+  # First two non-flag tokens after railway -> sub1/sub2; capture an explicit
+  # -e/--environment anywhere after it. Dequote values so `delete'` or
+  # `"production"` still classify.
   sub1=""; sub2=""; explicit_env=""
   skip_next=0
   for ((j=ri+1; j<${#toks[@]}; j++)); do
-    t="${toks[$j]}"
+    t="$(dequote "${toks[$j]}")"
     if [ "$skip_next" -eq 1 ]; then skip_next=0; continue; fi
     case "$t" in
       -e=*|--environment=*) explicit_env="${t#*=}"; continue ;;
-      -e|--environment)     explicit_env="${toks[$((j+1))]:-}"; skip_next=1; continue ;;
+      -e|--environment)     explicit_env="$(dequote "${toks[$((j+1))]:-}")"; skip_next=1; continue ;;
       -p|--project|-s|--service|-w|--workspace|-t|--team) skip_next=1; continue ;;
       --) continue ;;
       -*) continue ;;
@@ -151,7 +175,9 @@ for seg in "${segments[@]}"; do
   done
 
   has_set_flag=0
-  printf '%s' "$scan_seg" | grep -Eq -- '--set($|[[:space:]=])|--set-from-stdin' && has_set_flag=1
+  for ((j=ri+1; j<${#toks[@]}; j++)); do
+    case "$(dequote "${toks[$j]}")" in --set|--set=*|--set-from-stdin) has_set_flag=1 ;; esac
+  done
 
   decision=""; klass=""
   case "$sub1" in
